@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comando `cuentas`: estado de las cuentas de Claude en la terminal."""
+"""Comando `cuentas`: estado de las cuentas de Claude en la terminal. macOS, Linux y Windows."""
 import json
 import sys
 import urllib.request
@@ -150,7 +150,17 @@ def _traer_estado():
             return json.loads(json.load(resp)["files"][GIST_FILE]["content"])
 
 
+def _salida_utf8():
+    """La consola de Windows redirigida usa la página de códigos local y revienta con los emoji."""
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main():
+    _salida_utf8()
     try:
         estado = _traer_estado()
     except Exception as e:

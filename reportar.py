@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Reportero del tablero de cuentas de Claude. Solo stdlib."""
+"""Reportero del tablero de cuentas de Claude. Solo stdlib; corre en macOS, Linux y Windows."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -15,6 +16,9 @@ ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 TABLERO_DIR = Path.home() / ".claude-tablero"
 TOKEN_PATH = TABLERO_DIR / "token"
 LOG_PATH = TABLERO_DIR / "reportar.log"
+# Linux y Windows guardan ahí el login de Claude Code; el Mac lo usa de respaldo cuando el
+# Keychain rechaza la escritura (sesión SSH). Mismo JSON que la entrada del Keychain.
+CREDENCIALES_PATH = Path.home() / ".claude" / ".credentials.json"
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 # Toda entrada sin datos nuevos hace más de una semana se borra del gist. `fusionar` solo
 # agregaba, así que el estado crecía para siempre: un compu renombrado dejaba un fantasma
@@ -51,7 +55,7 @@ def ultima_actividad(projects_dir):
         return None
     reciente = max(jsonls, key=lambda p: p.stat().st_mtime)
     proyecto = None
-    with open(reciente, errors="replace") as fh:
+    with open(reciente, encoding="utf-8", errors="replace") as fh:
         for i, linea in enumerate(fh):
             if i >= 25:
                 break
@@ -87,7 +91,7 @@ def consumo_tokens(projects_dir, ahora, dias=CONSUMO_DIAS, tz=None):
         try:
             if f.stat().st_mtime < desde.timestamp():
                 continue
-            with open(f, errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace") as fh:
                 mensajes = _mensajes_con_uso(fh)
         except OSError:
             continue
@@ -154,16 +158,57 @@ def fusionar(estado, clave, cuenta, actividad, cupo, ahora, consumo=None):
     return estado
 
 
-def leer_token_anthropic():
+def _token_de(texto):
+    """`claudeAiOauth.accessToken` del JSON de credenciales de Claude Code, o None."""
+    try:
+        return (json.loads(texto).get("claudeAiOauth") or {}).get("accessToken") or None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _credenciales_keychain():
     try:
         r = subprocess.run(
             ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
             capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
-            return None
-        return (json.loads(r.stdout.strip()).get("claudeAiOauth") or {}).get("accessToken")
+        return r.stdout.strip() if r.returncode == 0 else None
     except Exception:
         return None
+
+
+def _credenciales_archivo(ruta=None):
+    try:
+        return Path(ruta or CREDENCIALES_PATH).read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
+        return None
+
+
+def _claves_de(texto):
+    """Solo los NOMBRES de las claves de las credenciales: los valores son secretos."""
+    try:
+        datos = json.loads(texto)
+        oauth = datos.get("claudeAiOauth")
+        return f"{sorted(datos)} / claudeAiOauth: {sorted(oauth) if isinstance(oauth, dict) else None}"
+    except (TypeError, ValueError, AttributeError):
+        return "no es un objeto JSON"
+
+
+def leer_token_anthropic(plataforma=None, ruta=None):
+    """Token OAuth de Claude Code: Keychain en Mac, archivo de credenciales en Linux y Windows.
+
+    Windows no lanza ningún proceso: la tarea corre con pythonw (sin consola) y cada
+    subprocess abriría una ventana cada 5 minutos.
+    """
+    if (plataforma or sys.platform) == "darwin":
+        tok = _token_de(_credenciales_keychain())
+        if tok:
+            return tok
+    texto = _credenciales_archivo(ruta)
+    tok = _token_de(texto)
+    if texto is not None and not tok:
+        # Sin esto un cambio de formato del archivo deja `cupo=no` para siempre sin explicación.
+        _log(f"credenciales sin accessToken; claves: {_claves_de(texto)}")
+    return tok
 
 
 def consultar_uso(token):
@@ -260,14 +305,17 @@ def _log(msg):
     try:
         TABLERO_DIR.mkdir(exist_ok=True)
         if LOG_PATH.exists() and LOG_PATH.stat().st_size > 200_000:
-            LOG_PATH.write_text("\n".join(LOG_PATH.read_text().splitlines()[-50:]) + "\n")
-        with open(LOG_PATH, "a") as fh:
+            viejas = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
+            LOG_PATH.write_text("\n".join(viejas) + "\n", encoding="utf-8")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now(timezone.utc).strftime(ISO)} {msg}\n")
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
-def _scutil_localhostname():
+def _scutil_localhostname(plataforma=None):
+    if (plataforma or sys.platform) != "darwin":
+        return None
     try:
         r = subprocess.run(["scutil", "--get", "LocalHostName"],
                            capture_output=True, text=True, timeout=10)
@@ -276,13 +324,42 @@ def _scutil_localhostname():
         return None
 
 
+def _hostname_corto(plataforma=None):
+    """Nombre corto del equipo, la clave con la que figura en el gist.
+
+    Mac y Linux siguen saliendo de `hostname -s`: cambiar la fuente le cambiaría la clave a un
+    compu que ya reporta y dejaría un fantasma una semana. Windows no pasa por ahí (su
+    `hostname` no acepta -s y no debe lanzar procesos) y el resto cae al nombre del sistema.
+    """
+    if (plataforma or sys.platform) != "win32":
+        try:
+            nombre = subprocess.run(["hostname", "-s"], capture_output=True,
+                                    text=True, timeout=10).stdout.strip()
+            if nombre:
+                return nombre
+        except Exception:
+            pass
+    try:
+        return socket.gethostname().split(".")[0].strip() or "desconocido"
+    except Exception:
+        return "desconocido"
+
+
+def _salida_utf8():
+    """La consola de Windows redirigida usa la página de códigos local y revienta con tildes."""
+    for flujo in (sys.stdout, sys.stderr):
+        try:
+            flujo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):  # None bajo pythonw, o sin reconfigure
+            pass
+
+
 def main(dry_run=False):
     try:
-        claude_json = json.loads((Path.home() / ".claude.json").read_text())
-    except (OSError, json.JSONDecodeError):
+        claude_json = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # ValueError: JSON roto o bytes que no son UTF-8
         claude_json = {}
-    hostname_s = subprocess.run(["hostname", "-s"], capture_output=True,
-                                text=True).stdout.strip() or "desconocido"
+    hostname_s = _hostname_corto()
     tok = leer_token_anthropic()
     uso = None
     if tok:
@@ -298,7 +375,8 @@ def main(dry_run=False):
         # Sin esto el reporte sale `ok … cupo=no` y la cuota se congela sin dejar rastro.
         presentes = sorted(k for k, v in uso.items() if v is not None) if isinstance(uso, dict) else []
         _log(f"uso sin cupo legible; claves con dato: {presentes}")
-    pat = TOKEN_PATH.read_text().strip() if TOKEN_PATH.exists() else None
+    # utf-8-sig: un token guardado desde PowerShell 5.1 trae BOM y GitHub lo rechazaría con 401.
+    pat = TOKEN_PATH.read_text(encoding="utf-8-sig").strip() if TOKEN_PATH.exists() else None
     if not pat:
         _log("sin PAT; abortando")
         sys.exit(1)
@@ -317,10 +395,12 @@ def main(dry_run=False):
 
 
 if __name__ == "__main__":
+    _salida_utf8()
     if "--probe" in sys.argv:
         tok = leer_token_anthropic()
         if not tok:
-            print("sin token (Keychain denegado o vacío)", file=sys.stderr)
+            print("sin token (Keychain denegado o vacío en Mac; en Linux y Windows falta "
+                  f"{CREDENCIALES_PATH})", file=sys.stderr)
             sys.exit(1)
         print(json.dumps(consultar_uso(tok), indent=2))
     else:

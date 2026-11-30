@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, time, unittest
+import json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -347,6 +347,181 @@ class TestMainRegistraCupoIlegible(unittest.TestCase):
     def test_cupo_legible_no_agrega_ruido(self):
         lineas = self._correr({"seven_day": {}}, {"semanal": {"pct": 1}})
         self.assertFalse(any("sin cupo" in l for l in lineas), lineas)
+
+
+RAIZ = str(Path(__file__).resolve().parents[1])
+
+
+class TestTokenAnthropic(unittest.TestCase):
+    """Mac guarda el login en el Keychain; Linux y Windows en ~/.claude/.credentials.json."""
+    CRED = json.dumps({"claudeAiOauth": {"accessToken": "tok-archivo", "refreshToken": "secreto-r"}})
+
+    def _archivo(self, tmp, texto, encoding="utf-8"):
+        p = Path(tmp) / ".credentials.json"
+        p.write_text(texto, encoding=encoding)
+        return p
+
+    def test_linux_y_windows_leen_el_archivo_sin_lanzar_procesos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta = self._archivo(tmp, self.CRED)
+            for plataforma in ("linux", "win32"):
+                with mock.patch.object(reportar.subprocess, "run", side_effect=AssertionError("subprocess")):
+                    self.assertEqual(reportar.leer_token_anthropic(plataforma, ruta), "tok-archivo")
+
+    def test_mac_prefiere_el_keychain(self):
+        keychain = mock.Mock(returncode=0, stdout=json.dumps(
+            {"claudeAiOauth": {"accessToken": "tok-keychain"}}) + "\n")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(reportar.subprocess, "run", return_value=keychain) as run:
+            ruta = self._archivo(tmp, self.CRED)
+            self.assertEqual(reportar.leer_token_anthropic("darwin", ruta), "tok-keychain")
+            self.assertEqual(run.call_args.args[0][0], "security")
+
+    def test_mac_sin_keychain_cae_al_archivo(self):
+        # Con el Keychain bloqueado (sesión SSH) Claude Code guarda el login en el archivo.
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta = self._archivo(tmp, self.CRED)
+            for fallo in ({"return_value": mock.Mock(returncode=44, stdout="")},
+                          {"side_effect": FileNotFoundError("security")}):
+                with mock.patch.object(reportar.subprocess, "run", **fallo):
+                    self.assertEqual(reportar.leer_token_anthropic("darwin", ruta), "tok-archivo")
+
+    def test_archivo_con_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta = self._archivo(tmp, self.CRED, encoding="utf-8-sig")
+            self.assertEqual(reportar.leer_token_anthropic("win32", ruta), "tok-archivo")
+
+    def test_sin_archivo_devuelve_none_sin_ruido(self):
+        with mock.patch.object(reportar, "_log") as log:
+            self.assertIsNone(reportar.leer_token_anthropic("linux", "/no/existe/.credentials.json"))
+        log.assert_not_called()
+
+    def test_archivo_sin_token_deja_los_nombres_de_las_claves_y_nunca_los_valores(self):
+        casos = (json.dumps({"claudeAiOauth": {"refreshToken": "secreto-r"}, "otra": "secreto-o"}),
+                 json.dumps(["lista"]), "esto no es json")
+        with tempfile.TemporaryDirectory() as tmp:
+            for texto in casos:
+                ruta = self._archivo(tmp, texto)
+                with mock.patch.object(reportar, "_log") as log:
+                    self.assertIsNone(reportar.leer_token_anthropic("linux", ruta))
+                lineas = [c.args[0] for c in log.call_args_list]
+                self.assertEqual(len(lineas), 1, lineas)
+                self.assertTrue(lineas[0].startswith("credenciales sin accessToken"), lineas)
+                self.assertNotIn("secreto", lineas[0])
+                if texto is casos[0]:
+                    self.assertIn("otra", lineas[0])
+                    self.assertIn("refreshToken", lineas[0])
+
+
+class TestNombreDelEquipo(unittest.TestCase):
+    """La clave de cada compu en el gist no puede cambiar: un nombre nuevo deja un fantasma una semana."""
+
+    def test_mac_y_linux_siguen_saliendo_de_hostname_s(self):
+        r = mock.Mock(returncode=0, stdout="Mario-Lenovo-V14-G4-IRU\n")
+        for plataforma in ("darwin", "linux"):
+            with mock.patch.object(reportar.subprocess, "run", return_value=r) as run, \
+                    mock.patch.object(reportar.socket, "gethostname", return_value="otro.dominio"):
+                self.assertEqual(reportar._hostname_corto(plataforma), "Mario-Lenovo-V14-G4-IRU")
+                self.assertEqual(run.call_args.args[0], ["hostname", "-s"])
+
+    def test_sin_comando_hostname_cae_al_nombre_del_sistema(self):
+        # Hay distros sin el binario `hostname`; antes el reporte moría ahí.
+        for fallo in ({"side_effect": FileNotFoundError("hostname")},
+                      {"return_value": mock.Mock(returncode=1, stdout="")}):
+            with mock.patch.object(reportar.subprocess, "run", **fallo), \
+                    mock.patch.object(reportar.socket, "gethostname", return_value="caja.dominio.local"):
+                self.assertEqual(reportar._hostname_corto("linux"), "caja")
+
+    def test_windows_no_lanza_procesos(self):
+        # Bajo pythonw (sin consola) cada subprocess abre una ventana cada 5 minutos.
+        with mock.patch.object(reportar.subprocess, "run", side_effect=AssertionError("subprocess")), \
+                mock.patch.object(reportar.socket, "gethostname", return_value="PC-DE-ANA"):
+            self.assertEqual(reportar._hostname_corto("win32"), "PC-DE-ANA")
+            self.assertIsNone(reportar._scutil_localhostname("win32"))
+            self.assertIsNone(reportar.leer_token_anthropic("win32", "/no/existe"))
+
+    def test_scutil_solo_en_mac(self):
+        r = mock.Mock(returncode=0, stdout="Santiagos-Mac-mini\n")
+        with mock.patch.object(reportar.subprocess, "run", return_value=r) as run:
+            self.assertEqual(reportar._scutil_localhostname("darwin"), "Santiagos-Mac-mini")
+            self.assertIsNone(reportar._scutil_localhostname("linux"))
+            self.assertEqual(run.call_count, 1)
+
+    def test_sin_ningun_nombre_queda_desconocido(self):
+        with mock.patch.object(reportar.socket, "gethostname", side_effect=OSError("x")):
+            self.assertEqual(reportar._hostname_corto("win32"), "desconocido")
+
+
+class TestCodificacion(unittest.TestCase):
+    """Windows abre los archivos con la página de códigos local, no en UTF-8.
+
+    Se reproduce en un proceso aparte con el locale C (ASCII): si el script no fija la
+    codificación, las tildes del nombre de la cuenta tumban el reporte.
+    """
+    CODIGO = r'''
+import json, locale, sys
+from pathlib import Path
+from unittest import mock
+if locale.getpreferredencoding(False).lower().replace("-", "") in ("utf8",):
+    print("LOCALE-UTF8"); sys.exit(0)
+import reportar
+home = Path.home()
+proyectos = home / ".claude" / "projects"
+with mock.patch.object(reportar, "leer_token_anthropic", return_value=None), \
+        mock.patch.object(reportar, "gist_get", return_value={}), \
+        mock.patch.object(reportar, "gist_patch") as patch:
+    reportar.main()
+estado = patch.call_args.args[1]
+print(json.dumps({"estado": estado, "actividad": reportar.ultima_actividad(proyectos)}))
+'''
+
+    def test_tildes_en_cuenta_proyecto_y_log(self):
+        with tempfile.TemporaryDirectory() as home:
+            h = Path(home)
+            (h / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"displayName": "Jesús Rincón 🟢"}}, ensure_ascii=False),
+                encoding="utf-8")
+            (h / ".claude-tablero").mkdir()
+            # PowerShell 5.1 escribe los archivos de texto con BOM.
+            (h / ".claude-tablero" / "token").write_text("ghp_x\n", encoding="utf-8-sig")
+            sesion = h / ".claude" / "projects" / "-x-diseño"
+            sesion.mkdir(parents=True)
+            (sesion / "a.jsonl").write_text(
+                json.dumps({"cwd": "/Users/x/diseño", "type": "user"}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "PYTHON"))}
+            env.update(LANG="C", LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0",
+                       HOME=home, USERPROFILE=home, PYTHONPATH=RAIZ)
+            r = subprocess.run([sys.executable, "-c", self.CODIGO], env=env,
+                               capture_output=True, text=True, encoding="utf-8")
+            if "LOCALE-UTF8" in r.stdout:
+                self.skipTest("este Python usa UTF-8 aunque el locale sea C")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            salida = json.loads(r.stdout)
+            (maquina,) = salida["estado"]["maquinas"].values()
+            self.assertEqual(maquina["cuenta"], "Jesús Rincón 🟢")
+            self.assertEqual(salida["actividad"]["proyecto"], "diseño")
+            log = (h / ".claude-tablero" / "reportar.log").read_text(encoding="utf-8")
+            self.assertIn("cuenta=Jesús Rincón 🟢 cupo=no", log)
+
+    def test_token_del_gist_con_bom_no_viaja_con_el_bom(self):
+        vistos = []
+        with mock.patch.object(reportar, "leer_token_anthropic", return_value=None), \
+                mock.patch.object(reportar, "armar_reporte", return_value=("Mini", None, None, None, {})), \
+                mock.patch.object(reportar, "gist_get", side_effect=lambda pat: vistos.append(pat) or {}), \
+                mock.patch.object(reportar, "gist_patch"), \
+                mock.patch.object(reportar, "_log"), \
+                tempfile.TemporaryDirectory() as tmp:
+            ruta = Path(tmp) / "token"
+            ruta.write_text("ghp_x\r\n", encoding="utf-8-sig")
+            with mock.patch.object(reportar, "TOKEN_PATH", ruta):
+                reportar.main()
+        self.assertEqual(vistos, ["ghp_x"])
+
+    def test_salida_utf8_tolera_que_no_haya_consola(self):
+        # pythonw deja sys.stdout y sys.stderr en None.
+        with mock.patch.object(reportar.sys, "stdout", None), mock.patch.object(reportar.sys, "stderr", None):
+            reportar._salida_utf8()
 
 
 class TestArmarReporte(unittest.TestCase):

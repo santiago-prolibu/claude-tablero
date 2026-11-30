@@ -1,5 +1,6 @@
-import sys, unittest
+import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cuentas
@@ -189,6 +190,35 @@ class TestSesionNoReportada(unittest.TestCase):
         self.assertNotIn("0%  sem", alpha)
         self.assertIn(" 11%", alpha)
         self.assertIn("4%", next(f for f in filas if "Zeta" in f))
+
+
+class TestSalida(unittest.TestCase):
+    """La consola de Windows redirigida usa la página de códigos local: sin UTF-8 los emoji revientan."""
+    CODIGO = r'''
+import json, locale, sys
+from unittest import mock
+if locale.getpreferredencoding(False).lower().replace("-", "") in ("utf8",):
+    sys.stdout.write("LOCALE-UTF8"); sys.exit(0)
+import cuentas
+with mock.patch.object(cuentas, "_traer_estado", return_value=json.loads(sys.argv[1])):
+    cuentas.main()
+'''
+
+    def test_imprime_emoji_aunque_el_locale_no_sea_utf8(self):
+        estado = {"version": 1, "maquinas": {}, "cuentas": {}}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "PYTHON"))}
+        env.update(LANG="C", LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0",
+                   PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        r = subprocess.run([sys.executable, "-c", self.CODIGO, json.dumps(estado)], env=env,
+                           capture_output=True, text=True, encoding="utf-8")
+        if "LOCALE-UTF8" in r.stdout:
+            self.skipTest("este Python usa UTF-8 aunque el locale sea C")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("→ Sin dato de cupo", r.stdout)
+
+    def test_tolera_que_no_haya_consola(self):
+        with mock.patch.object(cuentas.sys, "stdout", None), mock.patch.object(cuentas.sys, "stderr", None):
+            cuentas._salida_utf8()
 
 
 if __name__ == "__main__":
